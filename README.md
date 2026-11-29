@@ -7,8 +7,8 @@ then send them to the tag over Bluetooth straight from your phone.
   code. Remix any frame, including the built-in ones.
 - **Darkroom presets:** film-box cover, split-flap prayer board, barometer with the day's forecast, optical illusions,
   photos and headlines.
-- **Made for the panel:** artwork is dithered against the panel's real inks, text stays crisp, and every frame is fitted
-  automatically under the ~19.5 KB the tag stores per slot.
+- **Made for the panel:** artwork is dithered against the panel's real inks, text stays crisp, and the renderer targets
+  at most 15 transfer pages (18,165 bytes) per frame.
 - **One tap to send:** all frames go to the tag in one Bluetooth connection, the same way the Kodak app sends a slideshow.
 
 ## Use it
@@ -20,6 +20,18 @@ then send them to the tag over Bluetooth straight from your phone.
 3. Close the Kodak Memory Link app, press the tag's button, tap **Send to keys** and pick the tag (`MS01-Find My`).
 
 **Sending replaces every photo on the tag.** Find My pairing is not touched.
+
+To add a photo, select a slide, choose **Photo** under **Darkroom presets**, and pick an image. Drag the
+preview or use the arrow keys to position the crop, then adjust **Zoom** if needed. **Use photo** crops
+and resizes it to 240 × 240 pixels without the film frame, or 240 × 200 pixels with the film frame on.
+
+Choose **Name Badge** under **Darkroom presets** to add a name, phone number, email, and notes to a slide.
+Pick a font and background colour from the six display inks, then select **Use badge**. To edit it later,
+select the same slide and open **Name Badge** again.
+
+Drag a slide's grip to another position in the film strip. Hold it near either edge to scroll to more slots.
+With a keyboard, focus a slide and press **Shift + Left Arrow** or **Shift + Right Arrow**.
+The slides in between shift by one slot, and the new order is saved for the next send to the tag.
 
 ## Privacy
 

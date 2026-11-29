@@ -1,11 +1,14 @@
-import { SLOT_BUDGET, SIZE } from './protocol.js';
+import { INKS, SLOT_BUDGET, SIZE } from './protocol.js';
 import { fit, previewData, toB64, fromB64 } from './render.js';
 import { Tag, supported } from './ble.js';
 import { TEMPLATES, BLANK } from './templates.js';
 import { dayData } from './data.js';
 import { MODELS, writeSlide } from './claude.js';
+import { cropPhoto } from './photo-crop.js';
+import { bindSlotReordering } from './slot-reorder.js';
 
 const COUNT = 12;
+const FILM_BORDER = 20;
 const $ = (s) => document.querySelector(s);
 const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
@@ -14,10 +17,17 @@ const store = {
 
 const DEFAULTS = { owner: '', label: 'MY CAR KEYS', place: '', lat: null, lon: null, method: 'MoonsightingCommittee', madhab: 'shafi',
   hijriAdjust: 0, film: true, apiKey: '', model: 'claude-opus-5-5', effort: 'medium', style: '', chunk: 180 };
+const BADGE_DEFAULTS = { firstName: '', lastName: '', phone: '', email: '', notes: '', fontColor: 'black', backgroundColor: 'yellow' };
+const nameBadgeTemplate = TEMPLATES.find((template) => template.id === 'name-badge');
+const starterTemplates = TEMPLATES.filter((template) => template !== nameBadgeTemplate);
 let settings = { ...DEFAULTS, ...store.get('sts.settings', {}) };
-let slots = store.get('sts.slots', null) || Array.from({ length: COUNT }, (_, i) => ({ code: (TEMPLATES[i] || {}).code || BLANK, name: (TEMPLATES[i] || {}).name || 'Empty' }));
+let slots = store.get('sts.slots', null) || Array.from({ length: COUNT }, (_, i) => ({
+  code: starterTemplates[i]?.code || BLANK, name: starterTemplates[i]?.name || 'Empty',
+}));
 let current = 0, day = 'today', facts = null, busy = false;
-const photos = {}; // slot -> ImageBitmap (rebuilt from stored data URLs)
+const photos = new WeakMap(); // Slide object -> ImageBitmap (rebuilt from stored data URLs)
+let photoImporting = false;
+let renders = 0;
 
 function toast(text) {
   const t = $('#toast'); t.textContent = text; t.classList.add('show');
@@ -33,19 +43,32 @@ function dayDate() {
 }
 
 // ---------- rendering ----------
+/**
+ * Returns the drawing area available inside the selected frame.
+ *
+ * @param {boolean} film Whether to reserve space for film borders.
+ * @returns {{top: number, bottom: number, height: number}} Drawing bounds in pixels.
+ */
+function frameArea(film) {
+  const top = film ? FILM_BORDER : 0;
+  return { top, bottom: SIZE - top, height: SIZE - 2 * top };
+}
+
 function runCode(code, data, caption) {
   return new Promise((resolve, reject) => {
     const w = new Worker('js/runner-worker.js');
     const timer = setTimeout(() => { w.terminate(); reject(new Error('The slide code took too long (over 10 s).')); }, 10000);
     w.onmessage = ({ data: m }) => { clearTimeout(timer); w.terminate(); m.ok ? resolve(m) : reject(new Error(m.error.split('\n')[0])); };
     w.onerror = (e) => { clearTimeout(timer); w.terminate(); reject(new Error(e.message || 'Slide code crashed')); };
-    w.postMessage({ code, data, caption });
+    w.postMessage({ code, data, caption, area: frameArea(data.film) });
   });
 }
 
 async function render(i) {
   const s = slots[i];
-  const data = { ...facts, slot: i + 1, total: COUNT, film: settings.film, photo: photos[i] || null };
+  // Refresh saved badges that still use the preset. Developed frames are marked Custom.
+  if (s.badge && s.name === nameBadgeTemplate.name) s.code = nameBadgeTemplate.code;
+  const data = { ...facts, slot: i + 1, total: COUNT, film: settings.film, photo: photos.get(s) || null, badge: s.badge };
   const out = await runCode(s.code, data, s.caption);
   const r = fit(new Uint8ClampedArray(out.art), new Uint8ClampedArray(out.ink), out.dither || {});
   s.idx = toB64(r.idx); s.size = r.size; s.fits = r.fits; s.caption = out.caption; s.error = null;
@@ -54,7 +77,10 @@ async function render(i) {
 }
 
 async function renderSafe(i) {
-  try { await render(i); } catch (e) { slots[i].error = e.message; save(); }
+  renders++;
+  try { await render(i); }
+  catch (e) { slots[i].error = e.message; save(); }
+  finally { renders--; }
   drawThumb(i); if (i === current) drawEditor();
 }
 
@@ -70,7 +96,8 @@ function buildStrip() {
   slots.forEach((s, i) => {
     const b = document.createElement('button');
     b.className = 'frame'; b.dataset.i = i;
-    b.innerHTML = `<canvas width="${SIZE}" height="${SIZE}"></canvas><span class="no">${String(i + 1).padStart(2, '0')}</span><span class="kb"></span>`;
+    b.setAttribute('aria-keyshortcuts', 'Shift+ArrowLeft Shift+ArrowRight');
+    b.innerHTML = `<canvas width="${SIZE}" height="${SIZE}"></canvas><span class="frame-grip" aria-hidden="true"></span><span class="no">${String(i + 1).padStart(2, '0')}</span><span class="kb"></span>`;
     b.onclick = () => { current = i; selectFrame(); drawEditor(); };
     strip.appendChild(b);
     drawThumb(i);
@@ -81,12 +108,54 @@ function drawThumb(i) {
   const f = $(`#strip .frame[data-i="${i}"]`); if (!f) return;
   paint(f.querySelector('canvas'), slots[i].idx);
   const kb = f.querySelector('.kb'), s = slots[i];
+  f.setAttribute('aria-label', `Slot ${i + 1}, ${s.name || 'Custom'}`);
   kb.textContent = s.error ? '!' : s.size ? `${(s.size / 1000).toFixed(1)}K` : '';
   f.classList.toggle('bad', !!s.error || s.fits === false);
 }
 function selectFrame() {
-  document.querySelectorAll('#strip .frame').forEach((f) => f.classList.toggle('on', +f.dataset.i === current));
+  document.querySelectorAll('#strip .frame').forEach((f) => {
+    const selected = +f.dataset.i === current;
+    f.classList.toggle('on', selected);
+    f.setAttribute('aria-pressed', String(selected));
+  });
   $(`#strip .frame[data-i="${current}"]`)?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+}
+
+/** Returns whether the slide order can safely change. */
+function canMoveSlide() {
+  return !busy && renders === 0 && !photoImporting && !$('#sendBar').disabled;
+}
+
+/**
+ * Moves a slide and shifts the intervening slides by one position.
+ *
+ * @param {number} source Zero-based starting slot.
+ * @param {number} destination Zero-based target slot.
+ */
+async function moveSlide(source, destination) {
+  if (!canMoveSlide() || !slots[source] || !slots[destination] || source === destination) return;
+  const hadFocus = $(`#strip .frame[data-i="${source}"]`) === document.activeElement;
+  const draft = $('#code').value;
+  const hasDraft = source === current && draft !== slots[source].code;
+  setBusy(true, 'Updating slide order…');
+  try {
+    const [slide] = slots.splice(source, 1);
+    slots.splice(destination, 0, slide);
+    current = destination;
+    save();
+    selectFrame();
+    if (hadFocus) $(`#strip .frame[data-i="${current}"]`)?.focus({ preventScroll: true });
+    drawEditor();
+
+    // A slide's film label and frame code can depend on its slot number.
+    const first = Math.min(source, destination), last = Math.max(source, destination);
+    for (let i = first; i <= last; i++) drawThumb(i);
+    for (let i = first; i <= last; i++) await renderSafe(i);
+    if (hasDraft && current === destination) $('#code').value = draft;
+    toast(`Slide moved to slot ${destination + 1}`);
+  } finally {
+    setBusy(false);
+  }
 }
 
 // ---------- editor ----------
@@ -103,27 +172,93 @@ function drawEditor() {
   $('#prompt').placeholder = s.prompt ? `Last: ${s.prompt}` : 'Describe this frame. e.g. "a ray-traced chrome key on a chequerboard at sunset"';
 }
 
+/**
+ * Edits the selected frame's badge details and develops the badge on submission.
+ *
+ * @param {{name: string, code: string}} template The badge preset.
+ */
+function openNameBadge(template) {
+  const slot = current;
+  const frame = slots[slot];
+  const dialog = $('#nameBadge');
+  const form = dialog.querySelector('form');
+  const fields = form.elements;
+  for (const [key, fallback] of Object.entries(BADGE_DEFAULTS)) {
+    fields.namedItem(key).value = frame.badge?.[key] ?? fallback;
+  }
+
+  const font = fields.namedItem('fontColor');
+  const background = fields.namedItem('backgroundColor');
+  form.oninput = () => background.setCustomValidity('');
+  background.setCustomValidity('');
+  form.querySelector('button[type="button"]').onclick = () => dialog.close();
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (font.value === background.value) {
+      background.setCustomValidity('Choose a different background colour so the text is visible.');
+      background.reportValidity();
+      return;
+    }
+    const badge = Object.fromEntries(Object.keys(BADGE_DEFAULTS).map((key) => [key, fields.namedItem(key).value.trim()]));
+    Object.assign(frame, { badge, code: template.code, name: template.name, prompt: null });
+    dialog.close();
+    await renderSafe(slot);
+  };
+  dialog.showModal();
+}
+
 async function useTemplate(t) {
+  if (t.id === 'photo') {
+    if (!photoImporting) $('#photoInput').click();
+    return;
+  }
+  if (t.id === 'name-badge') {
+    if (!photoImporting) openNameBadge(t);
+    return;
+  }
   const s = slots[current];
+  delete s.badge;
   s.code = t.code; s.name = t.name; s.prompt = null;
-  if (t.id === 'photo') { $('#photoInput').click(); return; }
   await renderSafe(current);
 }
 
+/**
+ * Opens the crop editor and saves an approved photo to the selected frame.
+ *
+ * @param {File} file The selected image file.
+ * @returns {Promise<void>}
+ */
 async function loadPhoto(file) {
-  const img = await createImageBitmap(file);
-  const scale = Math.min(1, 480 / Math.max(img.width, img.height));
-  const c = document.createElement('canvas'); c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
-  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-  const url = c.toDataURL('image/jpeg', 0.85);
-  slots[current].photo = url;
-  photos[current] = await createImageBitmap(c);
-  slots[current].name = 'Photo';
-  slots[current].code = TEMPLATES.find((t) => t.id === 'photo').code;
-  await renderSafe(current);
+  if (photoImporting || busy) return;
+  photoImporting = true;
+  const slot = current;
+  const target = slots[slot];
+  const previousCode = target.code;
+  let image;
+  try {
+    image = await createImageBitmap(file);
+    if (target.code !== previousCode) return;
+    const crop = await cropPhoto($('#photoCrop'), image, SIZE, frameArea(settings.film).height);
+    if (!crop) return;
+    const photo = crop.toDataURL('image/jpeg', 0.85);
+    const bitmap = await createImageBitmap(crop);
+    if (target.code !== previousCode) { bitmap.close(); return; }
+    const template = TEMPLATES.find((t) => t.id === 'photo');
+    photos.get(target)?.close();
+    photos.set(target, bitmap);
+    delete target.badge;
+    Object.assign(target, { photo, name: template.name, code: template.code, prompt: null });
+    await renderSafe(slot);
+  } catch {
+    toast('Could not open the photo. Try a JPEG or PNG.');
+  } finally {
+    image?.close();
+    photoImporting = false;
+  }
 }
 
 async function askClaude() {
+  if (busy) return;
   const prompt = $('#prompt').value.trim();
   if (!prompt) { toast('Describe the frame first'); return; }
   if (!settings.apiKey) { openSettings(); toast('Add your Anthropic API key to use prompts'); return; }
@@ -132,7 +267,7 @@ async function askClaude() {
   let chars = 0;
   try {
     const { code } = await writeSlide({ apiKey: settings.apiKey, model: settings.model, effort: settings.effort, style: settings.style,
-      prompt, currentCode: remix ? s.code : null, data: { ...facts, slot: current + 1, total: COUNT, photo: photos[current] || null },
+      prompt, currentCode: remix ? s.code : null, data: { ...facts, slot: current + 1, total: COUNT, photo: photos.get(s) || null },
       onText: (t) => { chars += t.length; $('#busyText').textContent = `Claude is writing… ${chars} characters`; } });
     s.code = code; s.name = 'Claude'; s.prompt = prompt;
     $('#busyText').textContent = 'Rendering…';
@@ -154,29 +289,37 @@ async function loadFacts() {
 
 async function refreshAll() {
   setBusy(true, 'Rendering all frames…');
-  await loadFacts();
-  for (let i = 0; i < COUNT; i++) { $('#busyText').textContent = `Rendering frame ${i + 1} of ${COUNT}…`; await renderSafe(i); }
-  setBusy(false);
+  try {
+    await loadFacts();
+    for (let i = 0; i < COUNT; i++) { $('#busyText').textContent = `Rendering frame ${i + 1} of ${COUNT}…`; await renderSafe(i); }
+  } finally {
+    setBusy(false);
+  }
 }
 
 // ---------- send ----------
 async function send() {
+  const sendButton = $('#sendBar');
+  if (sendButton.disabled) return;
   if (!supported()) { toast('No Web Bluetooth here. Open this page in Bluefy (iPhone) or Chrome.'); return; }
   const ready = slots.map((s, i) => ({ ...s, i })).filter((s) => s.idx && !s.error && s.fits !== false && s.code !== BLANK);
   if (!ready.length) { toast('Nothing to send yet'); return; }
   if (!confirm(`Send ${ready.length} frame${ready.length > 1 ? 's' : ''} to the tag? This replaces every photo on it.`)) return;
   const log = $('#log'); log.textContent = '';
   const tag = new Tag((line) => { log.textContent += line + '\n'; log.scrollTop = log.scrollHeight; });
-  $('#sendBar').classList.add('sending');
+  sendButton.disabled = true;
+  sendButton.classList.add('sending');
   try {
     const good = await tag.sendSlideshow(ready.map((s) => ({ idx: fromB64(s.idx) })), { chunk: +settings.chunk || 180,
       onProgress: (f, text) => { $('#progressFill').style.width = `${Math.round(f * 100)}%`; $('#sendText').textContent = text; } });
     toast(good === ready.length ? `All ${good} frames are on your keys` : `${good} of ${ready.length} frames saved. See the log.`);
   } catch (e) {
     toast(e.name === 'NotFoundError' ? 'No tag chosen. Press its button and try again.' : `Send failed: ${e.message}`);
-    tag.disconnect();
+  } finally {
+    sendButton.disabled = false;
+    sendButton.classList.remove('sending');
+    $('#sendText').textContent = 'Send to keys';
   }
-  $('#sendBar').classList.remove('sending'); $('#sendText').textContent = 'Send to keys';
 }
 
 // ---------- settings ----------
@@ -209,22 +352,49 @@ function locate() {
 // ---------- boot ----------
 async function boot() {
   $('#model').innerHTML = MODELS.map((m) => `<option value="${m.id}">${m.name}</option>`).join('');
+  for (const select of $('#nameBadge').querySelectorAll('select')) {
+    select.replaceChildren(...INKS.map((ink) => new Option(ink[0].toUpperCase() + ink.slice(1), ink)));
+  }
   $('#templates').innerHTML = TEMPLATES.map((t) => `<button type="button" data-t="${t.id}">${t.name}</button>`).join('');
   $('#templates').onclick = (e) => { const t = TEMPLATES.find((x) => x.id === e.target.dataset.t); if (t && !busy) useTemplate(t); };
   $('#ask').onclick = () => !busy && askClaude();
   $('#prompt').onkeydown = (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) askClaude(); };
-  $('#run').onclick = async () => { slots[current].code = $('#code').value; slots[current].name = 'Custom'; await renderSafe(current); };
-  $('#photoInput').onchange = (e) => e.target.files[0] && loadPhoto(e.target.files[0]);
-  $('#clear').onclick = async () => { Object.assign(slots[current], { code: BLANK, name: 'Empty', prompt: null, photo: null }); delete photos[current]; await renderSafe(current); };
-  $('#gear').onclick = openSettings;
+  $('#run').onclick = async () => {
+    if (busy) return;
+    slots[current].code = $('#code').value;
+    slots[current].name = 'Custom';
+    await renderSafe(current);
+  };
+  $('#photoInput').onchange = (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (file) loadPhoto(file);
+  };
+  $('#clear').onclick = async () => {
+    if (!canMoveSlide()) return;
+    const slide = slots[current];
+    Object.assign(slide, { code: BLANK, name: 'Empty', prompt: null, photo: null });
+    delete slide.badge;
+    photos.get(slide)?.close();
+    photos.delete(slide);
+    await renderSafe(current);
+  };
+  $('#gear').onclick = () => !busy && openSettings();
   $('#settingsForm').onsubmit = saveSettings;
   $('#closeSettings').onclick = () => $('#settings').close();
   $('#locate').onclick = locate;
   $('#sendBar').onclick = () => !busy && send();
-  $('#day').onchange = async (e) => { day = e.target.value; await refreshAll(); };
+  $('#day').onchange = async (e) => {
+    if (busy) { e.target.value = day; return; }
+    day = e.target.value;
+    await refreshAll();
+  };
   if (!supported()) $('#nobt').hidden = false;
-  for (let i = 0; i < COUNT; i++) if (slots[i].photo) photos[i] = await createImageBitmap(await (await fetch(slots[i].photo)).blob());
+  for (const slide of slots) {
+    if (slide.photo) photos.set(slide, await createImageBitmap(await (await fetch(slide.photo)).blob()));
+  }
   buildStrip(); drawEditor();
+  bindSlotReordering($('#strip'), { canMove: canMoveSlide, move: moveSlide });
   if (!settings.lat) toast('Set your location in Settings for prayer times and weather');
   await refreshAll();
 }

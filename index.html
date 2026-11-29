@@ -27,11 +27,17 @@
 
   <p id="nobt" class="banner" hidden>This browser can't use Bluetooth. You can design here, but to send, open this page in <b>Bluefy</b> (iPhone) or <b>Chrome</b> (Mac, Android).</p>
 
-  <nav id="strip" class="strip" aria-label="Twelve frames"></nav>
+  <nav id="strip" class="strip" aria-label="Twelve frames" aria-describedby="reorderHelp"></nav>
+  <p id="reorderHelp" class="reorder-help">Drag the grip to reorder slides. With a keyboard, use Shift + Left or Right.</p>
 
   <main>
     <section class="mount">
-      <div class="mount-top"><span>ULTRACHROME</span><span>TRANSPARENCY</span></div>
+      <div class="mount-top">
+        <span>ULTRACHROME</span><span>TRANSPARENCY</span>
+        <button id="clear" class="clear-frame" type="button" aria-label="Clear selected frame" title="Clear selected frame">
+          <span aria-hidden="true"></span>
+        </button>
+      </div>
       <div class="window"><canvas id="big" width="240" height="240"></canvas><div class="spinner"></div></div>
       <div class="mount-bottom">
         <span id="slotName">Frame 01</span>
@@ -59,7 +65,7 @@
     <details class="code">
       <summary>Frame code</summary>
       <textarea id="code" spellcheck="false" rows="14"></textarea>
-      <div class="row"><button id="clear" class="ghost">Empty frame</button><button id="run" class="ghost">Develop</button></div>
+      <div class="row"><button id="run" class="ghost" title="Render the current frame code">Develop</button></div>
     </details>
 
     <details class="code">
@@ -72,6 +78,43 @@
     <span class="progress"><span id="progressFill"></span></span>
     <span id="sendText">Send to keys</span>
   </button>
+
+  <dialog id="photoCrop" aria-labelledby="photoCropTitle">
+    <form method="dialog">
+      <h2 id="photoCropTitle">Crop photo</h2>
+      <p id="photoCropHelp" class="note"></p>
+      <canvas tabindex="0" autofocus aria-label="Photo crop preview" aria-describedby="photoCropHelp"></canvas>
+      <label>Zoom <input type="range" min="1" max="4" step="0.01" value="1"></label>
+      <div class="row">
+        <button class="ghost" value="cancel">Cancel</button>
+        <button class="primary" value="use">Use photo</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="nameBadge" aria-labelledby="nameBadgeTitle">
+    <form>
+      <h2 id="nameBadgeTitle">Name Badge</h2>
+      <fieldset>
+        <legend>Badge details</legend>
+        <div class="two">
+          <label>First name <input name="firstName" maxlength="32" autofocus></label>
+          <label>Last name <input name="lastName" maxlength="32"></label>
+        </div>
+        <label>Phone number <input name="phone" type="tel" maxlength="32"></label>
+        <label>Email <input name="email" type="email" maxlength="80"></label>
+        <label>Notes <textarea name="notes" maxlength="120" rows="3"></textarea></label>
+        <div class="two">
+          <label>Font colour <select name="fontColor"></select></label>
+          <label>Background colour <select name="backgroundColor"></select></label>
+        </div>
+      </fieldset>
+      <div class="row">
+        <button type="button" class="ghost">Cancel</button>
+        <button type="submit" class="primary">Use badge</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="settings">
     <form id="settingsForm">
