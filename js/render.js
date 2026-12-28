@@ -21,7 +21,7 @@ function nearestPure(r, g, b) {
 }
 
 /** Floyd-Steinberg (serpentine) into the panel gamut. lambda > 0 trades detail for compressibility. */
-export function dither(rgba, { strength = 0.9, lambda = 0, contrast = 1, saturation = 1.15 } = {}) {
+export function dither(rgba, { strength = 0.9, lambda = 0, brightness = 1, contrast = 1, saturation = 1.15 } = {}) {
   const buf = new Float32Array(N * 3);
   for (let i = 0; i < N; i++) {
     let r = rgba[4 * i], g = rgba[4 * i + 1], b = rgba[4 * i + 2];
@@ -29,6 +29,7 @@ export function dither(rgba, { strength = 0.9, lambda = 0, contrast = 1, saturat
     r = r * a + 255 * (1 - a); g = g * a + 255 * (1 - a); b = b * a + 255 * (1 - a); // transparent = paper white
     const l = 0.3 * r + 0.59 * g + 0.11 * b;
     r = l + (r - l) * saturation; g = l + (g - l) * saturation; b = l + (b - l) * saturation;
+    r *= brightness; g *= brightness; b *= brightness;
     r = 128 + (r - 128) * contrast; g = 128 + (g - 128) * contrast; b = 128 + (b - 128) * contrast;
     for (let c = 0; c < 3; c++) {
       const v = Math.min(255, Math.max(0, [r, g, b][c])) / 255;
@@ -83,12 +84,50 @@ function despeckle(idx) {
   }
 }
 
-/** Dither art + stamp ink, raising the run penalty until the slide fits a slot. */
+/** Box-blur composited art before posterization to reduce isolated color changes. */
+export function smoothArt(rgba, radius) {
+  const tmp = new Float32Array(N * 3);
+  const out = new Uint8ClampedArray(N * 4);
+  const width = 2 * radius + 1;
+  for (let y = 0; y < SIZE; y++) {
+    for (let c = 0; c < 3; c++) {
+      const sample = (x) => {
+        const i = 4 * (y * SIZE + Math.max(0, Math.min(SIZE - 1, x)));
+        const a = rgba[i + 3] / 255;
+        return rgba[i + c] * a + 255 * (1 - a);
+      };
+      let sum = 0;
+      for (let x = -radius; x <= radius; x++) sum += sample(x);
+      for (let x = 0; x < SIZE; x++) {
+        tmp[3 * (y * SIZE + x) + c] = sum / width;
+        sum += sample(x + radius + 1) - sample(x - radius);
+      }
+    }
+  }
+  for (let x = 0; x < SIZE; x++) {
+    for (let c = 0; c < 3; c++) {
+      const sample = (y) => tmp[3 * (Math.max(0, Math.min(SIZE - 1, y)) * SIZE + x) + c];
+      let sum = 0;
+      for (let y = -radius; y <= radius; y++) sum += sample(y);
+      for (let y = 0; y < SIZE; y++) {
+        const i = 4 * (y * SIZE + x);
+        out[i + c] = sum / width; out[i + 3] = 255;
+        sum += sample(y + radius + 1) - sample(y - radius);
+      }
+    }
+  }
+  return out;
+}
+
+/** Map art + stamp ink, raising the run penalty until the slide fits a slot. */
 export function fit(artRgba, inkRgba, opts = {}) {
   const lambdas = [0, 0.1, 0.2, 0.35, 0.55, 0.8, 1.1, 1.5, 2, 3];
+  const options = opts.mode === 'poster' ? { ...opts, strength: 0 } : opts;
+  const radius = Number.isFinite(opts.smoothing) ? Math.min(5, Math.max(0, Math.round(opts.smoothing))) : 2;
+  const art = artRgba && opts.mode === 'poster' && radius ? smoothArt(artRgba, radius) : artRgba;
   let idx, size, lambda;
   for (lambda of lambdas) {
-    idx = artRgba ? dither(artRgba, { ...opts, lambda }) : new Uint8Array(N).fill(1);
+    idx = art ? dither(art, { ...options, lambda }) : new Uint8Array(N).fill(1);
     if (inkRgba) stamp(idx, inkRgba);
     size = encodedSize(idx);
     if (size <= SLOT_BUDGET || !artRgba) break;

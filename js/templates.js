@@ -1,6 +1,14 @@
 // Starter slides. Each is the body of an async function(art, ink, W, H, INK, FONTS, data, AREA) - the same
 // contract Claude writes to - so any of them can be remixed by prompt.
 
+export const LEGACY_PHOTO_CODE = `
+// Cover-crop the chosen photo into the picture area; it is dithered into the six inks afterwards.
+const ph = data.photo;
+if (!ph) { ink.fillStyle = INK.white; ink.textAlign = 'center'; ink.font = '12px ' + FONTS.din; ink.fillText('CHOOSE A PHOTO', W / 2, H / 2); return {}; }
+const s = Math.max(W / ph.width, AREA.height / ph.height);
+art.drawImage(ph, (W - ph.width * s) / 2, AREA.top + (AREA.height - ph.height * s) / 2, ph.width * s, ph.height * s);
+return { caption: 'Kodachrome moment' };`;
+
 export const TEMPLATES = [
   {
     id: 'title', name: 'Film box', code: `
@@ -118,9 +126,16 @@ return { caption: 'Café wall · every line is straight' };` },
 // Cover-crop the chosen photo into the picture area; it is dithered into the six inks afterwards.
 const ph = data.photo;
 if (!ph) { ink.fillStyle = INK.white; ink.textAlign = 'center'; ink.font = '12px ' + FONTS.din; ink.fillText('CHOOSE A PHOTO', W / 2, H / 2); return {}; }
-const s = Math.max(W / ph.width, AREA.height / ph.height);
-art.drawImage(ph, (W - ph.width * s) / 2, AREA.top + (AREA.height - ph.height * s) / 2, ph.width * s, ph.height * s);
-return { caption: 'Kodachrome moment' };` },
+const edit = data.photoEdit || {};
+const s = Math.max(W / ph.width, AREA.height / ph.height) * (edit.zoom ?? 1);
+const w = ph.width * s, h = ph.height * s;
+const x = (W - w) / 2 + (edit.x ?? 0) * (w - W) / 2;
+const y = AREA.top + (AREA.height - h) / 2 + (edit.y ?? 0) * (h - AREA.height) / 2;
+art.save();
+art.beginPath(); art.rect(0, AREA.top, W, AREA.height); art.clip();
+art.drawImage(ph, x, y, w, h);
+art.restore();
+return { caption: 'Kodachrome moment', dither: { brightness: edit.brightness ?? 1, contrast: edit.contrast ?? 1, saturation: 1.15 * (edit.saturation ?? 1) } };` },
   {
     id: 'headline', name: 'Headline', code: `
 const TITLE = 'GOOD\\nMORNING', SUB = data.dateLabel;

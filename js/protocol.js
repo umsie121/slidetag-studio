@@ -101,7 +101,7 @@ export function parseReply(bytes) {
 }
 
 export function missingPages(reply, count) {
-  if (!reply || reply.ok || reply.bitmap.length === 0) return [];
+  if (!reply || reply.ok || reply.bitmap.length < Math.ceil(count / 8)) return [];
   const miss = [];
   for (let i = 0; i < count; i++) {
     const byte = reply.bitmap[i >> 3];

@@ -1,7 +1,7 @@
 import { SLOT_BUDGET, SIZE } from './protocol.js';
 import { fit, previewData, toB64, fromB64 } from './render.js';
 import { Tag, supported } from './ble.js';
-import { TEMPLATES, BLANK } from './templates.js';
+import { TEMPLATES, BLANK, LEGACY_PHOTO_CODE } from './templates.js';
 import { dayData } from './data.js';
 import { MODELS, writeSlide } from './claude.js';
 
@@ -18,6 +18,12 @@ let settings = { ...DEFAULTS, ...store.get('sts.settings', {}) };
 let slots = store.get('sts.slots', null) || Array.from({ length: COUNT }, (_, i) => ({ code: (TEMPLATES[i] || {}).code || BLANK, name: (TEMPLATES[i] || {}).name || 'Empty' }));
 let current = 0, day = 'today', facts = null, busy = false;
 const photos = {}; // slot -> ImageBitmap (rebuilt from stored data URLs)
+const PHOTO_CODE = TEMPLATES.find((t) => t.id === 'photo').code;
+const PHOTO_DEFAULTS = { zoom: 1, x: 0, y: 0, brightness: 1, contrast: 1, saturation: 1, mode: 'photo', smoothing: 2 };
+const photoInputs = { zoom: '#photoZoom', x: '#photoX', y: '#photoY', brightness: '#photoBrightness',
+  contrast: '#photoContrast', saturation: '#photoSaturation', smoothing: '#photoSmoothing' };
+const revisions = Array(COUNT).fill(0), timers = Array(COUNT), pending = new Set();
+let drag = null;
 
 function toast(text) {
   const t = $('#toast'); t.textContent = text; t.classList.add('show');
@@ -43,19 +49,42 @@ function runCode(code, data, caption) {
   });
 }
 
-async function render(i) {
+async function render(i, revision) {
   const s = slots[i];
-  const data = { ...facts, slot: i + 1, total: COUNT, film: settings.film, photo: photos[i] || null };
+  const data = { ...facts, slot: i + 1, total: COUNT, film: settings.film, photo: photos[i] || null,
+    photoEdit: { ...PHOTO_DEFAULTS, ...s.photoEdit } };
   const out = await runCode(s.code, data, s.caption);
-  const r = fit(new Uint8ClampedArray(out.art), new Uint8ClampedArray(out.ink), out.dither || {});
+  if (revision !== revisions[i]) return;
+  const options = { ...out.dither };
+  delete options.mode;
+  if (s.code === PHOTO_CODE && data.photo) {
+    options.mode = data.photoEdit.mode;
+    options.smoothing = data.photoEdit.smoothing;
+  }
+  const r = fit(new Uint8ClampedArray(out.art), new Uint8ClampedArray(out.ink), options);
   s.idx = toB64(r.idx); s.size = r.size; s.fits = r.fits; s.caption = out.caption; s.error = null;
   save();
   return r;
 }
 
 async function renderSafe(i) {
-  try { await render(i); } catch (e) { slots[i].error = e.message; save(); }
+  clearTimeout(timers[i]);
+  const revision = ++revisions[i];
+  pending.add(i);
+  try { await render(i, revision); } catch (e) {
+    if (revision === revisions[i]) { slots[i].error = e.message; save(); }
+  }
+  if (revision !== revisions[i]) return;
+  pending.delete(i);
   drawThumb(i); if (i === current) drawEditor();
+}
+
+function schedulePhotoRender(i) {
+  ++revisions[i];
+  pending.add(i);
+  clearTimeout(timers[i]);
+  save();
+  timers[i] = setTimeout(() => renderSafe(i), 80);
 }
 
 function paint(canvas, idxB64) {
@@ -101,26 +130,82 @@ function drawEditor() {
   $('#err').textContent = s.error || '';
   $('#code').value = s.code;
   $('#prompt').placeholder = s.prompt ? `Last: ${s.prompt}` : 'Describe this frame. e.g. "a ray-traced chrome key on a chequerboard at sunset"';
+  const editing = !!s.photo && s.code === PHOTO_CODE;
+  $('#photoControls').hidden = !editing;
+  $('#big').classList.toggle('photo-editing', editing);
+  if (editing) {
+    const edit = { ...PHOTO_DEFAULTS, ...s.photoEdit };
+    for (const [key, selector] of Object.entries(photoInputs)) $(selector).value = edit[key];
+    $('#photoMode').value = edit.mode === 'poster' ? 'poster' : 'photo';
+    $('#posterSmoothing').hidden = edit.mode !== 'poster';
+  }
 }
 
 async function useTemplate(t) {
   const s = slots[current];
-  s.code = t.code; s.name = t.name; s.prompt = null;
   if (t.id === 'photo') { $('#photoInput').click(); return; }
+  s.code = t.code; s.name = t.name; s.prompt = null;
   await renderSafe(current);
 }
 
-async function loadPhoto(file) {
-  const img = await createImageBitmap(file);
-  const scale = Math.min(1, 480 / Math.max(img.width, img.height));
-  const c = document.createElement('canvas'); c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
-  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-  const url = c.toDataURL('image/jpeg', 0.85);
-  slots[current].photo = url;
-  photos[current] = await createImageBitmap(c);
-  slots[current].name = 'Photo';
-  slots[current].code = TEMPLATES.find((t) => t.id === 'photo').code;
-  await renderSafe(current);
+async function loadPhoto(file, i) {
+  clearTimeout(timers[i]);
+  const revision = ++revisions[i];
+  pending.add(i);
+  try {
+    const img = await createImageBitmap(file);
+    let scale = Math.min(1, 1920 / Math.max(img.width, img.height)), url;
+    const c = document.createElement('canvas'), ctx = c.getContext('2d');
+    try {
+      do {
+        c.width = Math.max(1, Math.round(img.width * scale)); c.height = Math.max(1, Math.round(img.height * scale));
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        for (const quality of [0.85, 0.72, 0.62]) {
+          url = c.toDataURL('image/jpeg', quality);
+          if (url.length <= 250000) break;
+        }
+        scale *= 0.8;
+      } while (url.length > 250000 && Math.max(c.width, c.height) > 240);
+    } finally { img.close(); }
+    if (url.length > 250000) throw new Error('Photo is too large to save');
+    const bitmap = await createImageBitmap(await (await fetch(url)).blob());
+    if (revision !== revisions[i]) { bitmap.close(); return; }
+    photos[i]?.close();
+    photos[i] = bitmap;
+    Object.assign(slots[i], { photo: url, photoEdit: { ...PHOTO_DEFAULTS }, name: 'Photo', code: PHOTO_CODE, prompt: null });
+    await renderSafe(i);
+  } finally {
+    if (revision === revisions[i]) pending.delete(i);
+  }
+}
+
+function updatePhoto(key, value) {
+  const s = slots[current];
+  s.photoEdit = { ...PHOTO_DEFAULTS, ...s.photoEdit, [key]: value };
+  schedulePhotoRender(current);
+}
+
+function startPhotoDrag(e) {
+  if (busy || $('#photoControls').hidden || e.button !== 0) return;
+  const ph = photos[current], edit = { ...PHOTO_DEFAULTS, ...slots[current].photoEdit };
+  const h = settings.film ? 200 : 240;
+  const scale = Math.max(SIZE / ph.width, h / ph.height) * edit.zoom;
+  drag = { slot: current, x: e.clientX, y: e.clientY, panX: edit.x, panY: edit.y,
+    overflowX: (ph.width * scale - SIZE) / 2, overflowY: (ph.height * scale - h) / 2,
+    pixelScale: SIZE / $('#big').getBoundingClientRect().width };
+  $('#big').setPointerCapture(e.pointerId);
+}
+
+function movePhotoDrag(e) {
+  if (!drag || drag.slot !== current || busy) return;
+  const clamp = (n) => Math.max(-1, Math.min(1, n));
+  const s = slots[current], edit = { ...PHOTO_DEFAULTS, ...s.photoEdit };
+  if (drag.overflowX > 0.001) edit.x = clamp(drag.panX + (e.clientX - drag.x) * drag.pixelScale / drag.overflowX);
+  if (drag.overflowY > 0.001) edit.y = clamp(drag.panY + (e.clientY - drag.y) * drag.pixelScale / drag.overflowY);
+  s.photoEdit = edit;
+  $('#photoX').value = edit.x; $('#photoY').value = edit.y;
+  schedulePhotoRender(current);
 }
 
 async function askClaude() {
@@ -144,6 +229,7 @@ async function askClaude() {
 
 function setBusy(on, text = '') {
   busy = on; document.body.classList.toggle('busy', on); $('#busyText').textContent = text;
+  $('#photoControls').querySelectorAll('input, select, button').forEach((el) => { el.disabled = on; });
 }
 
 // ---------- day facts ----------
@@ -162,6 +248,7 @@ async function refreshAll() {
 // ---------- send ----------
 async function send() {
   if (!supported()) { toast('No Web Bluetooth here. Open this page in Bluefy (iPhone) or Chrome.'); return; }
+  if (pending.size) { toast('Please wait for the photo preview to finish rendering'); return; }
   const ready = slots.map((s, i) => ({ ...s, i })).filter((s) => s.idx && !s.error && s.fits !== false && s.code !== BLANK);
   if (!ready.length) { toast('Nothing to send yet'); return; }
   if (!confirm(`Send ${ready.length} frame${ready.length > 1 ? 's' : ''} to the tag? This replaces every photo on it.`)) return;
@@ -169,14 +256,20 @@ async function send() {
   const tag = new Tag((line) => { log.textContent += line + '\n'; log.scrollTop = log.scrollHeight; });
   $('#sendBar').classList.add('sending');
   try {
-    const good = await tag.sendSlideshow(ready.map((s) => ({ idx: fromB64(s.idx) })), { chunk: +settings.chunk || 180,
+    const good = await tag.sendSlideshow(ready.map((s) => ({ idx: fromB64(s.idx), frame: s.i + 1 })), { chunk: Number(settings.chunk),
       onProgress: (f, text) => { $('#progressFill').style.width = `${Math.round(f * 100)}%`; $('#sendText').textContent = text; } });
-    toast(good === ready.length ? `All ${good} frames are on your keys` : `${good} of ${ready.length} frames saved. See the log.`);
+    toast(`All ${good} frames are on your keys`);
   } catch (e) {
-    toast(e.name === 'NotFoundError' ? 'No tag chosen. Press its button and try again.' : `Send failed: ${e.message}`);
-    tag.disconnect();
+    if (e.name === 'NotFoundError') toast('No tag chosen. Press its button and try again.');
+    else {
+      if (!log.textContent.includes('Send stopped:')) log.textContent += `Send stopped: ${e.message}\n`;
+      $('#sendLog').open = true;
+      $('#sendLog').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      toast('Send stopped. See the Send log for details.');
+    }
+  } finally {
+    $('#sendBar').classList.remove('sending'); $('#sendText').textContent = 'Send to keys';
   }
-  $('#sendBar').classList.remove('sending'); $('#sendText').textContent = 'Send to keys';
 }
 
 // ---------- settings ----------
@@ -214,16 +307,40 @@ async function boot() {
   $('#ask').onclick = () => !busy && askClaude();
   $('#prompt').onkeydown = (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) askClaude(); };
   $('#run').onclick = async () => { slots[current].code = $('#code').value; slots[current].name = 'Custom'; await renderSafe(current); };
-  $('#photoInput').onchange = (e) => e.target.files[0] && loadPhoto(e.target.files[0]);
-  $('#clear').onclick = async () => { Object.assign(slots[current], { code: BLANK, name: 'Empty', prompt: null, photo: null }); delete photos[current]; await renderSafe(current); };
+  $('#photoInput').onchange = (e) => {
+    const file = e.target.files[0], i = current;
+    e.target.value = '';
+    if (file) loadPhoto(file, i).catch((err) => toast(`Could not load photo: ${err.message}`));
+  };
+  for (const [key, selector] of Object.entries(photoInputs)) {
+    $(selector).oninput = (e) => updatePhoto(key, Number(e.target.value));
+  }
+  $('#photoMode').onchange = (e) => {
+    $('#posterSmoothing').hidden = e.target.value !== 'poster';
+    updatePhoto('mode', e.target.value);
+  };
+  $('#resetPhoto').onclick = () => {
+    slots[current].photoEdit = { ...PHOTO_DEFAULTS };
+    schedulePhotoRender(current); drawEditor();
+  };
+  $('#big').onpointerdown = startPhotoDrag;
+  $('#big').onpointermove = movePhotoDrag;
+  $('#big').onpointerup = $('#big').onpointercancel = $('#big').onlostpointercapture = () => { drag = null; };
+  $('#clear').onclick = async () => {
+    Object.assign(slots[current], { code: BLANK, name: 'Empty', prompt: null, photo: null, photoEdit: null });
+    photos[current]?.close(); delete photos[current]; await renderSafe(current);
+  };
   $('#gear').onclick = openSettings;
   $('#settingsForm').onsubmit = saveSettings;
   $('#closeSettings').onclick = () => $('#settings').close();
   $('#locate').onclick = locate;
-  $('#sendBar').onclick = () => !busy && send();
+  $('#sendBar').onclick = () => !busy && !$('#sendBar').classList.contains('sending') && send();
   $('#day').onchange = async (e) => { day = e.target.value; await refreshAll(); };
   if (!supported()) $('#nobt').hidden = false;
-  for (let i = 0; i < COUNT; i++) if (slots[i].photo) photos[i] = await createImageBitmap(await (await fetch(slots[i].photo)).blob());
+  for (let i = 0; i < COUNT; i++) {
+    if (slots[i].code === LEGACY_PHOTO_CODE) slots[i].code = PHOTO_CODE;
+    if (slots[i].photo) photos[i] = await createImageBitmap(await (await fetch(slots[i].photo)).blob());
+  }
   buildStrip(); drawEditor();
   if (!settings.lat) toast('Set your location in Settings for prayer times and weather');
   await refreshAll();
